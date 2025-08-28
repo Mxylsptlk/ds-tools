@@ -52,13 +52,12 @@ def inflections(v: Iterable) -> list[tuple]:
     return list(zip(inflections + 1, np.sign(sign_diff[inflections])))
 
 
-def elbows(v: Iterable) -> list[tuple]:
+def elbows(v: Iterable) -> tuple[int, int]:
     """
-    This is a sketchy elbows function to account for changes in inflection
-        (i.e. concavity)
-    Returns list of tuples of (elbow, direction) with
-        elbow: numerical index of elbow location
-        direction: -1 if curve right of (xmax, ymax) vector, +1 if to the left
+    This is a sketchy elbows function to account for changes in concavity
+    Returns min and max elbows (elbow under and elbow over), respectively.
+    If the graph doesn't change concavity over the crossline,
+        it will return the same number twice.
     """
     xy = np.array(list(enumerate(v)))
     get_norm = partial(orthonorm, b=xy[-1])
@@ -69,11 +68,13 @@ def elbows(v: Iterable) -> list[tuple]:
     _norm_diffs = np.diff(np.sign(_norms))[1:-1]
     cross_points, = np.where(_norm_diffs)
     for i_1 in cross_points:
-        d = np.sign(_norm_diffs[i_1])
-        idx = np.argmax(np.abs(_norms)[i_0:i_1+1]) + i_0 - np.sign(i_0)
-        elbows.append((int(xy[idx][0]), int(d)))
+        tNorms = _norms[i_0:i_1+1]
+        idx = np.argmax(np.abs(tNorms)) + i_0 - np.sign(i_0)
+        elbows.append((int(xy[idx][0]), _norms[idx]))
         i_0 = i_1 + 1
-    idx = np.argmax(_norms[i_0:]) + i_0 - np.sign(i_0)
-    elbows.append((int(xy[idx][0]), -d))
-    return elbows
+    tNorms = _norms[i_0:]
+    idx = np.argmax(np.abs(tNorms)) + i_0 - np.sign(i_0)
+    elbows.append((int(xy[idx][0]), _norms[idx]))
+    elbows = np.array(elbows).T
+    return elbows[0][np.argmin(elbows[1])], elbows[0][np.argmax(elbows[1])]
 
