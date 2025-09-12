@@ -78,3 +78,16 @@ def elbows(v: Iterable) -> tuple[int, int]:
     elbows = np.array(elbows).T
     return elbows[0][np.argmin(elbows[1])], elbows[0][np.argmax(elbows[1])]
 
+
+def vert_elbow(x: Iterable, y: Iterable|None = None) -> int:
+    if y is None:
+        y = np.array(x)
+        x = np.array(range(len(y)))
+    else:
+        y = np.array(y)
+        x = np.array(x)
+    xy = np.array([[x[0],x[-1]], [y[0], y[-1]]])
+    y2 = np.interp(x, *xy)
+    return x[np.argmax(np.abs(y2-y))]
+    
+    
