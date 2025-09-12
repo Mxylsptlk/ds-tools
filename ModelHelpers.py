@@ -1,0 +1,305 @@
+from typing import Callable, Iterable, Literal, Sequence
+from functools import partial
+from itertools import chain
+
+import numpy as np
+import pandas as pd
+from scipy.special import logit, expit
+from matplotlib import pyplot as plt
+
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import (
+    StandardScaler, OneHotEncoder, TargetEncoder,
+    MinMaxScaler, scale, minmax_scale,
+    FunctionTransformer, PolynomialFeatures
+)
+from sklearn.impute import SimpleImputer, KNNImputer
+
+from sklearn.linear_model import LinearRegression, LogisticRegression
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.ensemble import GradientBoostingRegressor
+
+from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
+
+from sklearn.base import clone, BaseEstimator, TransformerMixin, RegressorMixin
+
+
+class TwoPassImputer(BaseEstimator, TransformerMixin):
+    """
+    Class for column replacement and regression imputation.
+
+    """
+    def __init__(
+            self,
+            impute_these: str | list[str],
+            coalesce_by: str | list[str] | dict[str, str|list[str]] | None = None,
+            relate_to: str | list[str] | dict[str, str|list[str]] | None = None,
+            reg: bool | None = None,
+            log: bool = False
+    ) -> None:
+        super().__init__()
+        isstr = lambda obj: isinstance(obj, str)
+        self.__impute_these = [impute_these] if isstr(impute_these) else impute_these
+        self.__coalesce_col = coalesce_by
+        self.__relate_to_cols = relate_to
+        self.__reg = reg
+        if (reg is None) and (relate_to is not None):
+            self.__reg = True
+        if self.__reg:
+            self.__relate_to_cols = [relate_to] if isstr(relate_to) else relate_to
+        self.__pivot = not reg
+        self.__log = log
+        self.__lr = dict()
+        self.__pivots = dict()
+        ##  ----    This is for sklearn.
+        self.impute_these = self.__impute_these
+        self.coalesce_by = coalesce_by
+        self.relate_to = relate_to
+        self.reg = self.__reg
+        self.pivot = not reg
+        self.log = log
+    
+    def coalesce(self, X: pd.DataFrame) -> pd.DataFrame:
+        X = X.copy()
+        if self.__coalesce_col is None:
+            return X
+        if isinstance(self.__coalesce_col, dict):
+            for col, fillers in self.__coalesce_col.items():
+                if isinstance(fillers, str):
+                    fillers = [fillers]
+                for filler in fillers:
+                    if col in self.__impute_these:
+                        X[col] = X[col].fillna(X[filler])
+            return X
+        coalesce = self.__coalesce_col
+        if isinstance(coalesce, str):
+            coalesce = [coalesce]
+        for col in self.__impute_these:
+            for c in coalesce:
+                X[col] = X[col].fillna(X[c])
+        return X
+    
+    @staticmethod
+    def wrap_mator(mator, loggify: bool = False):
+        pipelist = [('scale', StandardScaler())]
+        if loggify:
+            pipelist += [('log', FunctionTransformer(np.log1p, np.expm1))]
+            pipelist = pipelist[::-1]
+        transformer = Pipeline(pipelist)
+        return TransformedTargetRegressor(mator, transformer=transformer)
+    
+    @property
+    def __pipe(self) -> Pipeline:
+        mator = self.wrap_mator(LinearRegression(), self.__log)
+        return Pipeline([
+            ('scale', StandardScaler()),
+            ('regressor', mator)
+        ])
+    
+    def __fit_regression(self, X, y):
+        return clone(self.__pipe).fit(X[~y.isna()], y[~y.isna()])
+    
+    def fit(self, X: pd.DataFrame, y=None):
+        if not (self.__reg or self.__pivot):
+            return self
+        X = X.copy()
+        imputes = self.__impute_these
+        if self.__relate_to_cols is None:
+            self.__relate_to_cols = [
+                c for c in X.columns
+                if c not in imputes
+            ]
+        relate_to = self.__relate_to_cols
+        if isinstance(relate_to, dict):
+            imputes = []
+            for response, predictors in relate_to.items():
+                if response not in self.__impute_these:
+                    imputes.append(response)
+                    continue
+                if self.__reg:
+                    self.__lr[response] = self.__fit_regression(
+                        X[predictors],
+                        X[response]
+                    )
+                else:
+                    assert isinstance(response, str), f"relate_to must be string for pivoting."
+                    self.__pivots[response] = (
+                        X.groupby(predictors)[response]
+                        .mean()
+                    )
+            relate_to = list(chain(*relate_to.values()))
+        for response in imputes:
+            if self.__reg:
+                self.__lr[response] = self.__fit_regression(
+                    X[relate_to],
+                    X[response]
+                )
+            else:
+                assert isinstance(response, str), f"relate_to must be string for pivoting."
+                self.__pivots[response] = (
+                    X.groupby(relate_to)[response]
+                    .mean()
+                )
+        return self
+    
+    def transform(self, X: pd.DataFrame, y=None) -> pd.DataFrame:
+        X = self.coalesce(X)
+        if self.__reg:
+            for response, model in self.__lr.items():
+                predictors = self.__relate_to_cols
+                if predictors is None:
+                    raise ValueError(f"Imputer not properly fit. relate_to is None.")
+                if isinstance(predictors, dict):
+                    predictors = predictors[response]
+                Y = pd.Series(model.predict(X[predictors]), index=X.index)
+                X[response] = (
+                    X[response]
+                    .fillna(Y)
+                )
+            return X
+        for response, pivot in self.__pivots.items():
+            relate_to = self.__relate_to_cols
+            if isinstance(relate_to, dict):
+                relate_to = relate_to[response]
+            X[response] = (
+                X[response]
+                .fillna(pivot.get(X[relate_to]))
+            )
+        return X
+
+
+class MinMaxInflatedRegressor(BaseEstimator, RegressorMixin):
+    def __init__(
+            self,
+            min: float | None = 0,
+            max: float | None = None,
+            classifier = LogisticRegression(),
+            regressor = LinearRegression(),
+            # link: tuple[Callable] | None = None
+    ) -> None:
+        super().__init__()
+        nomin = min is None
+        nomax = max is None
+        # nolink = link is None
+        if nomin and nomax:
+            raise ValueError(f"Min or Max required for inflated model")
+        # if nolink and (not nomin) and (not nomax):
+        #     self.__link = (logit, expit)
+        self.__min = min
+        self.__max = max
+        self.__classifier = classifier
+        self.__regressor = regressor
+        self.__estimators = dict()
+        self.min = min
+        self.max = max
+        self.classifier = classifier
+        self.regressor = regressor
+    
+    @property
+    def estimators(self) -> dict:
+        return self.__estimators
+    
+    @staticmethod
+    def noninflated_prob(*args) -> np.ndarray:
+        """
+        Given one or two mutually exclusive arrays of probabilities
+            in order of x value (i.e. prob(x=0) then/or prob(x=1)),
+            this calculates the remaining probability 
+        """
+        if len(args) == 0:
+            raise ValueError(f"Min or Max probability required")
+        if any([(a<0).any() or (a>1).any() for a in args if a is not None]):
+            raise ValueError(f"Non-probability entered")
+        if len(args) == 1:
+            return 1 - args[0]
+        pmin, pmax = args[:2]
+        pnotmax = 1-pmax
+        condl = pmin/pnotmax # Mutual exclusivity
+        return (1-condl)*pnotmax
+    
+    def __get_prob_args(self, *args, **kwargs) -> tuple:
+        inflations = (self.__min is not None) + (self.__max is not None)
+        p_min = None
+        p_max = None
+        assert len(args) + len(kwargs) == inflations, "Probability argument mismatch"
+        argsout = []
+        if self.__min is not None:
+            p_min = kwargs.get('p_min', None)
+            if p_min is None:
+                assert len(args) > 0, "p_min is required for defined minimum"
+                p_min = args[0]
+                argsout.append(p_min)
+        if self.__max is not None:
+            p_max = kwargs.get('p_max', None)
+            if p_max is None:
+                assert len(args) > 0, "p_max is required for defined maximum"
+                p_max = args[-1]
+                argsout.append(p_max)
+        return tuple(argsout)
+    
+    def __get_probs(
+            self,
+            *args,
+            **kwargs
+    ) -> np.ndarray:
+        args = self.__get_prob_args(*args, **kwargs)
+        probs = self.noninflated_prob(*args)
+        p_min = None if self.__min is None else args[0]
+        p_max = None if self.__max is None else args[-1]
+        if p_min is not None:
+            probs = np.concatenate((
+                p_min.reshape((len(p_min),1)),
+                probs.reshape((len(p_min),1))
+            ), axis=1)
+        if p_max is not None:
+            probs = np.concatenate((
+                probs.reshape((len(p_max),1)),
+                p_max.reshape((len(p_max),1))
+            ), axis=1)
+        return probs
+    
+    def __calc(self, y_reg: np.ndarray, *args, **kwargs) -> np.ndarray:
+        numvals = (self.__min is not None) + (self.__max is not None)
+        if len(args) < numvals:
+            raise ValueError(f"Not enough probabilities for inflated values")
+        values = np.clip(y_reg, self.__min, self.__max).copy()
+        n = len(values)
+        values = values.reshape((n, 1))
+        if self.__min is not None:
+            min_ = np.repeat(self.__min, n).reshape((n, 1))
+            values = np.concatenate((min_, values), axis=1)
+        if self.__max is not None:
+            max_ = np.repeat(self.__max, n).reshape((n, 1))
+            values = np.concatenate((values, max_), axis=1)
+        print(values.shape)
+        probs = self.__get_probs(*args, **kwargs)
+        print(probs.shape)
+        return np.sum(values * probs, axis=1)
+    
+    def fit(self, X: np.ndarray | pd.DataFrame, y: np.ndarray | pd.Series):
+        y_between = np.repeat(True, len(y))
+        if self.__min is not None:
+            y_min = (y == self.__min).astype(int)
+            y_between &= ~y_min
+            self.estimators['min'] = clone(self.__classifier).fit(X, y_min)
+        if self.__max is not None:
+            y_max = (y == self.__max).astype(int)
+            y_between &= ~y_max
+            self.estimators['max'] = clone(self.__classifier).fit(X, y_max)
+        self.estimators['regressor'] = (
+            clone(self.__regressor)
+            .fit(X[y_between], y[y_between])
+        )
+        return self
+    
+    def predict(self, X: np.ndarray | pd.DataFrame) -> np.ndarray:
+        y_hat = self.estimators['regressor'].predict(X)
+        probs = []
+        if self.__min is not None:
+            print("Adding min probabilities")
+            probs.append(self.estimators['min'].predict_proba(X)[:,1])
+        if self.__max is not None:
+            print("Adding max probabilities")
+            probs.append(self.estimators['max'].predict_proba(X)[:,1])
+        return self.__calc(y_hat, *probs)
+
