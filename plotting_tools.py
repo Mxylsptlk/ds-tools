@@ -116,12 +116,14 @@ class BaseAnimator:
             frame_idx: int|float,
             label: str,
             data: pd.Series,
+            expand: bool = True,
             **kwargs
     ) -> None:
         self.__frames[frame_idx]['lines'].update({
             label: dict(data=data, label=kwargs.pop('label', label), **kwargs)
         })
-        self.__expand_axes(data)
+        if expand:
+            self.__expand_axes(data)
     
     def __load_line(self, label, line_dict) -> None:
         assert self.__ax is not None, "Plot must be activated before loading layers"
