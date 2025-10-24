@@ -22,6 +22,7 @@ from sklearn.ensemble import GradientBoostingRegressor
 from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
 
 from sklearn.base import clone, BaseEstimator, TransformerMixin, RegressorMixin
+from sklearn.exceptions import NotFittedError
 
 
 class TwoPassImputer(BaseEstimator, TransformerMixin):
@@ -31,7 +32,7 @@ class TwoPassImputer(BaseEstimator, TransformerMixin):
     """
     def __init__(
             self,
-            impute_these: str | list[str],
+            impute_these: str | list[str] | None = None,
             coalesce_by: str | list[str] | dict[str, str|list[str]] | None = None,
             relate_to: str | list[str] | dict[str, str|list[str]] | None = None,
             reg: bool | None = None,
@@ -52,10 +53,10 @@ class TwoPassImputer(BaseEstimator, TransformerMixin):
         self.__lr = dict()
         self.__pivots = dict()
         ##  ----    This is for sklearn.
-        self.impute_these = self.__impute_these
+        self.impute_these = impute_these
         self.coalesce_by = coalesce_by
         self.relate_to = relate_to
-        self.reg = self.__reg
+        self.reg = reg
         self.pivot = not reg
         self.log = log
     
@@ -99,16 +100,24 @@ class TwoPassImputer(BaseEstimator, TransformerMixin):
     def __fit_regression(self, X, y):
         return clone(self.__pipe).fit(X[~y.isna()], y[~y.isna()])
     
+    def get_feature_names_out(self, *args, **kwargs) -> list:
+        if not hasattr(self, 'feature_names'):
+            raise AttributeError(f"{self.__class__} not fit")
+        else:
+            return self.feature_names
+    
     def fit(self, X: pd.DataFrame, y=None):
         if not (self.__reg or self.__pivot):
             return self
         X = X.copy()
-        imputes = self.__impute_these
+        self.feature_names = X.columns.to_list()
+        if self.__impute_these is None:
+            self.__impute_these = X.columns.to_list()
         if self.__relate_to_cols is None:
-            self.__relate_to_cols = [
+            self.__relate_to_cols = {imp: [
                 c for c in X.columns
-                if c not in imputes
-            ]
+                if c != imp
+            ] for imp in self.__impute_these}
         relate_to = self.__relate_to_cols
         if isinstance(relate_to, dict):
             imputes = []
@@ -127,17 +136,17 @@ class TwoPassImputer(BaseEstimator, TransformerMixin):
                         X.groupby(predictors)[response]
                         .mean()
                     )
-            relate_to = list(chain(*relate_to.values()))
-        for response in imputes:
+            # relate_to = list(chain(*relate_to.values()))
+        # for response in imputes:
             if self.__reg:
                 self.__lr[response] = self.__fit_regression(
-                    X[relate_to],
+                    X[predictors],
                     X[response]
                 )
             else:
                 assert isinstance(response, str), f"relate_to must be string for pivoting."
                 self.__pivots[response] = (
-                    X.groupby(relate_to)[response]
+                    X.groupby(predictors)[response]
                     .mean()
                 )
         return self
@@ -271,21 +280,25 @@ class MinMaxInflatedRegressor(BaseEstimator, RegressorMixin):
         if self.__max is not None:
             max_ = np.repeat(self.__max, n).reshape((n, 1))
             values = np.concatenate((values, max_), axis=1)
-        print(values.shape)
         probs = self.__get_probs(*args, **kwargs)
-        print(probs.shape)
         return np.sum(values * probs, axis=1)
     
     def fit(self, X: np.ndarray | pd.DataFrame, y: np.ndarray | pd.Series):
         y_between = np.repeat(True, len(y))
         if self.__min is not None:
-            y_min = (y == self.__min).astype(int)
+            y_min = (y == self.__min)
             y_between &= ~y_min
-            self.estimators['min'] = clone(self.__classifier).fit(X, y_min)
+            self.estimators['min'] = (
+                clone(self.__classifier)
+                .fit(X, y_min.astype(int))
+            )
         if self.__max is not None:
-            y_max = (y == self.__max).astype(int)
+            y_max = (y == self.__max)
             y_between &= ~y_max
-            self.estimators['max'] = clone(self.__classifier).fit(X, y_max)
+            self.estimators['max'] = (
+                clone(self.__classifier)
+                .fit(X, y_max.astype(int))
+            )
         self.estimators['regressor'] = (
             clone(self.__regressor)
             .fit(X[y_between], y[y_between])
@@ -302,4 +315,75 @@ class MinMaxInflatedRegressor(BaseEstimator, RegressorMixin):
             print("Adding max probabilities")
             probs.append(self.estimators['max'].predict_proba(X)[:,1])
         return self.__calc(y_hat, *probs)
+
+
+class LowCountEncoder(BaseEstimator, TransformerMixin):
+    def __init__(
+            self,
+            max_cat_count: int = 30,
+            replace_with: str = 'other',
+            log: bool = False
+    ):
+        self.max_cat_count = max_cat_count
+        self.replace_with = replace_with
+        self.log = log
+        self.elbows = []
+        self.value_counts = []
+        
+    @staticmethod
+    def vert_elbow(x: np.ndarray, y: np.ndarray | None = None) -> int:
+        if y is None:
+            y = np.array(x)
+            x = np.array(range(len(y)))
+        else:
+            y = np.array(y)
+            x = np.array(x)
+        xy = np.array([[x[0],x[-1]], [y[0], y[-1]]])
+        y2 = np.interp(x, *xy)
+        return x[np.argmax(np.abs(y2-y))]
+    
+    def get_elbow_cats(self, cat: np.ndarray):
+        cats, vcs = np.unique(cat, return_counts=True)
+        if len(cats) < self.max_cat_count:
+            return cats
+        if self.log: vcs = np.log(vcs)
+        vcs_idx = np.argsort(vcs)
+        self.value_counts.append(pd.Series(vcs[vcs_idx], index=cats[vcs_idx]))
+        elbow = self.vert_elbow(vcs[vcs_idx])
+        self.elbows.append(elbow)
+        idx = max([len(cats)-self.max_cat_count, elbow])
+        hinge = vcs_idx[idx:]
+        return cats[hinge]
+    
+    def process_cats(self, cat: np.ndarray, keeps: np.ndarray):
+        return np.where(np.isin(cat, keeps), cat, self.replace_with)
+    
+    def fit(self, X: pd.DataFrame | np.ndarray, y=None):
+        self.__keeps = dict()
+        if type(X) is pd.DataFrame:
+            self.__columns = X.columns
+            X = X.values
+        else:
+            self.__columns = ['c_'+str(i) for i in range(X.shape[1])]
+        for c_i, vector in enumerate(X.T):
+            self.__keeps[self.__columns[c_i]] = self.get_elbow_cats(vector)
+        self.fit_ = True
+        return self
+    
+    def get_feature_names_out(self, input_features=None):
+        if not hasattr(self, 'fit_'):
+            raise NotFittedError("LowCountEncoder not fit")
+        return list(self.__columns)
+    
+    def transform(self, X: pd.DataFrame | np.ndarray):
+        X = X.copy()
+        newX = []
+        if type(X) is pd.DataFrame:
+            X = X.values
+        for c_i, vector in enumerate(X.T):
+            col = self.__columns[c_i]
+            keeps = self.__keeps[col]
+            newX.append(self.process_cats(vector, keeps))
+        return pd.DataFrame(newX, index=self.__columns).T
+
 

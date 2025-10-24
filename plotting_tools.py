@@ -1,10 +1,11 @@
 from collections import defaultdict
-from typing import Iterable, TypedDict
+from typing import Iterable, TypedDict, Sequence
 import numpy as np
 import pandas as pd
 from matplotlib import pyplot as plt
 from matplotlib import animation
 from sklearn.base import clone
+from scipy.interpolate import UnivariateSpline
 
 class Frame:
     """
@@ -264,3 +265,46 @@ class BaseAnimator:
         self.animation.save(file_name, writer='pillow')
         print(f"Animation written to {file_name}")
 
+
+def mean_scan(
+        x: np.ndarray|pd.Series,
+        y: np.ndarray|pd.Series,
+        bw: float = .1,
+        scatter_alpha: float = 0.3,
+        **kwargs
+) -> None:
+    if type(x) is pd.Series:
+        x = x.to_numpy()
+    if type(y) is pd.Series:
+        y = y.to_numpy()
+    plt.scatter(x, y, color='gray', alpha=scatter_alpha)
+    xx = np.arange(x.min(), x.max(), (bw/10*(x.max()-x.min())))
+    xxd = np.ndarray(len(xx))
+    xxd[:-10] = xx[10:]
+    xxd[-10:] = xx[-1]
+    xxd = np.column_stack([xx,xxd])
+    yy = np.apply_along_axis(
+        lambda _x: np.mean(y[(_x[0]<=x)&(x<=_x[1])]),
+        1,
+        xxd
+    )
+    plt.plot(xx, yy)
+
+
+def over_under_plot(
+        x: np.ndarray|pd.Series,
+        y: np.ndarray|pd.Series,
+        bw: float = .01,
+        scatter_alpha: float = 0.3,
+        **kwargs
+) -> None:
+    if type(x) is pd.Series:
+        x = x.to_numpy()
+    if type(y) is pd.Series:
+        y = y.to_numpy()
+    plt.scatter(x, y, color='gray', alpha=scatter_alpha)
+    xx = np.arange(x.min(), x.max(), (bw*(x.max()-x.min())))
+    yy = np.array([np.mean(y[x>=_x]) for _x in xx])
+    plt.plot(xx, yy, color='green')
+    yy = np.array([np.mean(y[x<=_x]) for _x in xx])
+    plt.plot(xx, yy, color='purple')

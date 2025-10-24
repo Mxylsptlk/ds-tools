@@ -1,19 +1,20 @@
 
 from typing import Callable, Iterable, Literal
-from functools import partial
-from itertools import chain
+from datetime import datetime
 
 import numpy as np
 import pandas as pd
 from matplotlib import pyplot as plt
 
+from sklearn.base import clone
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import (
-    StandardScaler, OneHotEncoder, TargetEncoder,
-    MinMaxScaler, scale, minmax_scale,
-    FunctionTransformer, PolynomialFeatures
+    StandardScaler, MinMaxScaler, scale, minmax_scale,
+    FunctionTransformer
 )
 from sklearn.impute import SimpleImputer, KNNImputer
+
+from sklearn.neighbors import KernelDensity
 
 from sklearn.linear_model import LinearRegression
 from sklearn.ensemble import RandomForestRegressor
@@ -21,7 +22,10 @@ from sklearn.ensemble import GradientBoostingRegressor
 
 from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
 
-from sklearn.model_selection import train_test_split, GridSearchCV
+from sklearn.model_selection import (
+    train_test_split, KFold, StratifiedKFold,
+    GridSearchCV
+)
 
 # from sklearn.model_selection import TimeSeriesSplit
 from sklearn.feature_selection import SequentialFeatureSelector
@@ -32,13 +36,15 @@ from sklearn.metrics import (
                             mean_squared_error
                             )
 from sklearn.metrics import make_scorer, get_scorer
+from sklearn.metrics import roc_curve, roc_auc_score, precision_recall_curve
 
 
 def sMAPE(y_true: Iterable, y_pred: Iterable):
     y_true = np.array(y_true)
     y_pred = np.array(y_pred)
     hp = (y_true + y_pred)/2
-    return np.abs((y_pred - y_true)/hp).sum()
+    hp = np.where(hp==0, np.nan, hp)
+    return np.nan_to_num(np.abs((y_pred - y_true)/hp)).sum()
 
 
 def wrap_estimator(
@@ -46,7 +52,7 @@ def wrap_estimator(
         scaler,
         transforms: tuple[Callable] | list[tuple[Callable]] | None = None
 ):
-    if isinstance(transforms, Iterable) and (not isinstance(transforms[0], Iterable)):
+    if isinstance(transforms, tuple) and (not isinstance(transforms[0], tuple)):
         transforms = [transforms]
     transforms = [] if transforms is None else transforms
     est_transform_list = []
@@ -153,6 +159,31 @@ def get_importances(pipe, transformed = True) -> pd.Series:
     
     return pd.Series(importances[idx], index = np.array(names)[idx])
 
+
+def importance_scan(
+        X: pd.DataFrame,
+        y: pd.Series,
+        model: Pipeline,
+        strat: np.ndarray | None = None,
+        transformed_regressor: bool = False
+) -> pd.DataFrame:
+    """
+    This runs a K-fold Splot on the dataset, trains the model on each fold,
+    and a df with the (uniformly) non-zero importances for each training.
+    """
+    skf = KFold(n_splits=10) if strat is None else StratifiedKFold(n_splits=10)
+    args = [X] if strat is None else [X, strat]
+    importances = []
+    print('Starting:', datetime.now().strftime('%H:%M:%S'))
+    for i, (tr_idx, te_idx) in enumerate(skf.split(*args)):
+        print(f'Split {i} Starting:', datetime.now().strftime('%H:%M:%S'))
+        pipe = clone(model).fit(X.iloc[tr_idx], y.iloc[tr_idx])
+        importances.append(get_importances(pipe, transformed=transformed_regressor))
+    imp = pd.DataFrame(importances)
+    print('Finished:', datetime.now().strftime('%H:%M:%S'))
+    return imp.T[(imp > 0).apply(all)].T
+
+
 def plot_importances(
         pipe,
         transformed = True,
@@ -189,3 +220,106 @@ def update_features_list(
             new_features[k] = list(feats)
     return new_features
 
+
+def get_cdf(p_hat: np.ndarray, y: np.ndarray, scale: bool = False) -> tuple:
+    p = []
+    lows = []
+    highs = []
+    for t in (thresh := np.arange(.01,1,.01)):
+        tp = np.mean(p_hat<=t)
+        tlow = np.mean(y[p_hat<=t])
+        thigh = np.mean(y[p_hat>=t])
+        if scale:
+            tlow /= np.mean(y)
+        p.append(tp)
+        lows.append(tlow)
+        highs.append(thigh)
+    return thresh, np.array(p), np.array(lows), np.array(highs)
+
+
+def get_density(
+        x: np.ndarray,
+        bw: float | None = None,
+        shrink: bool = False,
+        return_threshold = False
+) -> np.ndarray | tuple:
+    _bw = .02 * (x.max() - x.min()) if bw is None else bw
+    thresh = np.linspace(x.min(), x.max(), 100)
+    kde = KernelDensity(bandwidth=_bw)
+    kde.fit(x.reshape(-1,1))
+    vol = kde.score_samples(thresh.reshape(-1,1))
+    vol = np.exp(vol)
+    vol = vol/np.max(vol) if shrink else vol
+    if return_threshold:
+        return thresh, vol
+    return vol
+
+
+def plot_cdf(
+        p_hat:np.ndarray,
+        y: np.ndarray,
+        scale: bool = False,
+        pr: bool = False
+) -> None:
+    if type(y) is pd.Series:
+        y = y.values
+    t, p, y_low, y_high = get_cdf(p_hat, y, scale=scale)
+    vol = get_density(p_hat, shrink=True)
+    plt.fill_between(t, vol[1:], color='red', alpha=0.3)
+    plt.plot(t, p, color='red', label='prediction cdf')
+    if pr:
+        prec, recall, th = precision_recall_curve(y, p_hat)
+        plt.plot(
+            th, prec[:-1],
+            color='blue',
+            linestyle='--',
+            alpha=0.5,
+            label='Precision (TP/PP)'
+        )
+        fpr, tpr, th = roc_curve(y, p_hat)
+        plt.plot(
+            th, tpr,
+            color='green',
+            linestyle='--',
+            alpha=0.5,
+            label='Recall (TP/AP)'
+        )
+        plt.plot(
+            th, fpr,
+            color='red',
+            linestyle='--',
+            alpha=0.5,
+            label='False Positive Rate'
+        )
+        diff = np.argmax(np.abs(tpr - fpr))
+        plt.vlines(th[diff],fpr[diff],tpr[diff],color='gray',linestyles='--')
+    else:
+        low_label = 'pct trues below p' if not scale else "pct falses below p"
+        high_label = "pct trues above p"
+        plt.plot(t, y_low, color='blue', label=low_label)
+        plt.plot(t, y_high, color='green', label=high_label)
+    plt.xlabel('Threshold')
+    plt.ylabel('Density or Value')
+    plt.legend()
+
+
+def jitter(x: np.ndarray) -> np.ndarray:
+    return x + np.random.normal(0, x.mean()/10)
+
+
+def plot_roc(y, p, color: str | None = None, label: str = '') -> None:
+    fpr, tpr, th = roc_curve(y, p)
+    auc = np.round(roc_auc_score(y, p), 2)
+    plt.plot(fpr, tpr, color=color, label=f'{label}: {auc=}')
+    args = []
+    for t in np.linspace(0,1,5):
+        arg = np.argmax(th<=t)
+        plt.text(fpr[arg], 0, str(t), color=color)
+        args.append(arg)
+    plt.scatter(fpr[args], tpr[args], color=color)
+    plt.title('ROC Curve')
+    plt.xlabel('False Positive Rate')
+    plt.ylabel('True Positive Rate')
+
+
+# def plot_cat_assess()

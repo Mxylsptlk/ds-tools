@@ -1,4 +1,4 @@
-from typing import Iterable
+from typing import Iterable, Sequence
 from functools import partial
 import numpy as np
 import pandas as pd
@@ -34,8 +34,8 @@ def maxima(v: Iterable) -> tuple[np.ndarray, np.ndarray]:
     v = np.array(v)
     vdiff = np.diff(v)
     sign_diff = np.diff(np.sign(vdiff))
-    maxima, = np.where(sign_diff)
-    return maxima, -np.sign(sign_diff[maxima])
+    _maxima, = np.where(sign_diff)
+    return _maxima, -np.sign(sign_diff[_maxima])
 
 
 def inflections(v: Iterable) -> list[tuple]:
@@ -52,13 +52,16 @@ def inflections(v: Iterable) -> list[tuple]:
     return list(zip(inflections + 1, np.sign(sign_diff[inflections])))
 
 
-def elbows(v: Iterable) -> tuple[int, int]:
+def elbows(v: Sequence) -> tuple[int, int]:
     """
     This is a sketchy elbows function to account for changes in concavity
     Returns min and max elbows (elbow under and elbow over), respectively.
     If the graph doesn't change concavity over the crossline,
         it will return the same number twice.
     """
+    v = list(v)
+    if v[-1] < v[0]:
+        v = [np.max(v) - vv for vv in v]
     xy = np.array(list(enumerate(v)))
     get_norm = partial(orthonorm, b=xy[-1])
     _norms = np.array(list(map(get_norm, xy)))
@@ -80,6 +83,11 @@ def elbows(v: Iterable) -> tuple[int, int]:
 
 
 def vert_elbow(x: Iterable, y: Iterable|None = None) -> int:
+    """
+    Simpler but less accurate elbow function.
+    Just returns the single maximum vertical distance
+        from the linear interpolation line.
+    """
     if y is None:
         y = np.array(x)
         x = np.array(range(len(y)))
