@@ -1,5 +1,5 @@
 from collections import defaultdict
-from typing import Iterable, TypedDict, Sequence
+from typing import Iterable, TypedDict, Sequence, Callable
 import numpy as np
 import pandas as pd
 from matplotlib import pyplot as plt
@@ -266,13 +266,15 @@ class BaseAnimator:
         print(f"Animation written to {file_name}")
 
 
-def mean_scan(
+def agg_scan(
         x: np.ndarray|pd.Series,
         y: np.ndarray|pd.Series,
+        agg_fn: Callable = np.mean,
         bw: float = .1,
         scatter_alpha: float = 0.3,
+        return_values: bool = False,
         **kwargs
-) -> None:
+) -> tuple[np.ndarray, np.ndarray] | None:
     if type(x) is pd.Series:
         x = x.to_numpy()
     if type(y) is pd.Series:
@@ -284,12 +286,33 @@ def mean_scan(
     xxd[-10:] = xx[-1]
     xxd = np.column_stack([xx,xxd])
     yy = np.apply_along_axis(
-        lambda _x: np.mean(y[(_x[0]<=x)&(x<=_x[1])]),
+        lambda _x: agg_fn(y[(_x[0]<=x)&(x<=_x[1])]),
         1,
         xxd
     )
     plt.plot(xx, yy)
+    if return_values:
+        return xx, yy
 
+
+def mean_scan(
+        x: np.ndarray|pd.Series,
+        y: np.ndarray|pd.Series,
+        bw: float = .1,
+        scatter_alpha: float = 0.3,
+        **kwargs
+) -> tuple[np.ndarray, np.ndarray] | None:
+    return agg_scan(x, y, bw=bw, scatter_alpha=scatter_alpha, **kwargs)
+
+
+def imprecision(p_hat: np.ndarray, y: np.ndarray, target_value = 1):
+    fn = lambda x: np.mean(x==target_value)
+    yrange = y.min(), y.max()
+    plt.plot(yrange,yrange, color='gray', linestyle='--')
+    xx, yy = agg_scan(p_hat, y, fn, return_values=True)
+    plt.xlabel('Prediction')
+    plt.ylabel('Proportion Correct')
+    return xx, xx-yy
 
 def over_under_plot(
         x: np.ndarray|pd.Series,
