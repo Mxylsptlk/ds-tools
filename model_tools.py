@@ -322,7 +322,7 @@ def plot_roc(y, p, color: str | None = None, label: str = '') -> None:
     plt.ylabel('True Positive Rate')
 
 
-class resample:
+class resampler:
     __min_subsample = 30
 
     @classmethod
@@ -389,5 +389,17 @@ class resample:
             pos_idx = X.index[y==cat]
             idx += list(np.random.choice(pos_idx, size=k_, replace=True))
         return X.loc[idx], y.loc[idx]
+    
+    @classmethod
+    def supersample(
+        cls,
+        X: pd.DataFrame,
+        y: pd.Series,
+        size: int | float = 1.0
+    ) -> tuple[pd.DataFrame, pd.Series]:
+        """
+        Alias for oversample method
+        """
+        return cls.oversample(X, y, size)
     
 
