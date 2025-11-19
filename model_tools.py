@@ -264,8 +264,8 @@ def plot_cdf(
     if type(y) is pd.Series:
         y = y.values
     t, p, y_low, y_high = get_cdf(p_hat, y, scale=scale)
-    vol = get_density(p_hat, shrink=True)
-    plt.fill_between(t, vol[1:], color='red', alpha=0.3)
+    vol = get_density(p_hat, shrink=True, return_threshold=True)
+    plt.fill_between(*vol, color='red', alpha=0.3)
     plt.plot(t, p, color='red', label='prediction cdf')
     if pr:
         prec, recall, th = precision_recall_curve(y, p_hat)
@@ -322,4 +322,72 @@ def plot_roc(y, p, color: str | None = None, label: str = '') -> None:
     plt.ylabel('True Positive Rate')
 
 
-# def plot_cat_assess()
+class resample:
+    __min_subsample = 30
+
+    @classmethod
+    def set_subsample_min(cls, value) -> None:
+        cls.__min_subsample = value
+    
+    @classmethod
+    def __validate_size(
+        cls,
+        size: int | float,
+        n_classes: int
+    ) -> None:
+        if size < 0:
+            raise ValueError(f"{size=} cannot be less than zero")
+        if (size != int(size)) and (size > 1):
+            raise ValueError(f"Float {size=} must be a valid proportion")
+        nmin = cls.__min_subsample * n_classes
+        if (size == int(size)) and (size > 1) and (size < nmin):
+            raise ValueError(f"Integer {size=} cannot be smaller than {nmin} "
+                             f"(n_classes * min_subsample)")
+    
+    @classmethod
+    def get_valid_counts(cls, y: pd.Series, size: int | float) -> tuple:
+        classes, cts = np.unique(y, return_counts=True)
+        cls.__validate_size(size,len(classes))
+        if size > 1:
+            size = size / len(y)
+        cts = (size*cts).round().astype(int)
+        if any(cts < cls.__min_subsample):
+            bad_classes = classes[(size*cts) < cls.__min_subsample]
+            raise ValueError(f"{bad_classes} contain too few elements.")
+        return classes, cts
+    
+    @classmethod
+    def undersample(
+        cls,
+        X: pd.DataFrame,
+        y: pd.Series,
+        proportion: float = 1.0,
+        replace: bool = False
+    ) -> tuple[pd.DataFrame, pd.Series]:
+        assert proportion <= 1.0, "proportion argument must be 1 or less"
+        classes, cts = cls.get_valid_counts(y, proportion)
+        i_ = np.argmin(cts)
+        k_ = int(cts[i_])
+        idx = []
+        for cat in classes:
+            pos_idx = X.index[y==cat]
+            idx += list(np.random.choice(pos_idx, size=k_, replace=replace))
+        return X.loc[idx], y.loc[idx]
+    
+    @classmethod
+    def oversample(
+        cls,
+        X: pd.DataFrame,
+        y: pd.Series,
+        size: int | float = 1.0
+    ) -> tuple[pd.DataFrame, pd.Series]:
+        classes, cts = cls.get_valid_counts(y, size)
+        i_ = np.argmax(cts)
+        k_ = int(cts[i_])
+        idx = []
+        for cat in classes:
+            pos_idx = X.index[y==cat]
+            idx += list(np.random.choice(pos_idx, size=k_, replace=True))
+        return X.loc[idx], y.loc[idx]
+    
+

@@ -282,8 +282,9 @@ def agg_scan(
     plt.scatter(x, y, color='gray', alpha=scatter_alpha)
     xx = np.arange(x.min(), x.max(), (bw/10*(x.max()-x.min())))
     xxd = np.ndarray(len(xx))
-    xxd[:-10] = xx[10:]
-    xxd[-10:] = xx[-1]
+    bbw = int(1/bw)
+    xxd[:-bbw] = xx[bbw:]
+    xxd[-bbw:] = xx[-1]
     xxd = np.column_stack([xx,xxd])
     yy = np.apply_along_axis(
         lambda _x: agg_fn(y[(_x[0]<=x)&(x<=_x[1])]),
@@ -305,14 +306,16 @@ def mean_scan(
     return agg_scan(x, y, bw=bw, scatter_alpha=scatter_alpha, **kwargs)
 
 
-def imprecision(p_hat: np.ndarray, y: np.ndarray, target_value = 1):
+def imprecision(p_hat: np.ndarray, y: np.ndarray, target_value = 1, bw=0.1):
     fn = lambda x: np.mean(x==target_value)
     yrange = y.min(), y.max()
     plt.plot(yrange,yrange, color='gray', linestyle='--')
-    xx, yy = agg_scan(p_hat, y, fn, return_values=True)
-    plt.xlabel('Prediction')
-    plt.ylabel('Proportion Correct')
+    xx, yy = agg_scan(p_hat, y, fn, bw=bw, return_values=True)
+    plt.xlabel('Expected Proportion')
+    plt.ylabel('Approx. Actual Proportion')
+    plt.title('Imprecision Plot')
     return xx, xx-yy
+
 
 def over_under_plot(
         x: np.ndarray|pd.Series,
@@ -331,3 +334,31 @@ def over_under_plot(
     plt.plot(xx, yy, color='green')
     yy = np.array([np.mean(y[x<=_x]) for _x in xx])
     plt.plot(xx, yy, color='purple')
+
+
+def cat_mean_plot(
+        cat: Sequence,
+        num: Sequence,
+        log: bool = False,
+        alpha: float = 0.1,
+        aggfunc: str | Callable = 'mean',
+        ax = None
+):
+    if type(cat) is pd.Series:
+        cat = cat.values
+    if type(num) is pd.Series:
+        num = num.values
+    possible_cats, catloc = np.unique(cat, return_inverse=True)
+    df = pd.DataFrame({'cat':catloc, 'num':num})
+    if ax is None:
+        _, ax = plt.subplots()
+    ax.scatter(df.cat, df.num, alpha=alpha)
+    ax.plot(df.groupby('cat')['num'].agg(aggfunc))
+    ax.set_xticks(
+        list(np.unique(catloc)),
+        [str(pc) for pc in possible_cats]
+    )
+    if log:
+        ax.set(yscale='log')
+    return ax
+
