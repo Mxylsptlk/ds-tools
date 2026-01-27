@@ -352,8 +352,8 @@ class resampler:
             size = size / len(y)
         cts = (size*cts).round().astype(int)
         if any(cts < cls.__min_subsample):
-            bad_classes = classes[(size*cts) < cls.__min_subsample]
-            raise ValueError(f"{bad_classes} contain too few elements.")
+            bad_classes = classes[cts < cls.__min_subsample]
+            raise ValueError(f"{bad_classes} contain too few elements: {list(cts)}.")
         return classes, cts
     
     @classmethod
@@ -364,6 +364,9 @@ class resampler:
         proportion: float = 1.0,
         replace: bool = False
     ) -> tuple[pd.DataFrame, pd.Series]:
+        """
+        Undersamples larger classes to equal the size of the smallest class
+        """
         assert proportion <= 1.0, "proportion argument must be 1 or less"
         classes, cts = cls.get_valid_counts(y, proportion)
         i_ = np.argmin(cts)
@@ -381,6 +384,9 @@ class resampler:
         y: pd.Series,
         size: int | float = 1.0
     ) -> tuple[pd.DataFrame, pd.Series]:
+        """
+        Oversamples smaller classes to equal the size of the largest class
+        """
         classes, cts = cls.get_valid_counts(y, size)
         i_ = np.argmax(cts)
         k_ = int(cts[i_])

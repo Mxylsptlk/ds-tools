@@ -1,4 +1,5 @@
 from typing import Callable, Iterable, Literal, Sequence
+import inspect
 from functools import partial
 from itertools import chain
 
@@ -20,6 +21,7 @@ from sklearn.ensemble import RandomForestRegressor
 from sklearn.ensemble import GradientBoostingRegressor
 
 from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
+from sklearn.model_selection import GridSearchCV
 
 from sklearn.base import clone, BaseEstimator, TransformerMixin, RegressorMixin
 from sklearn.exceptions import NotFittedError
@@ -205,6 +207,14 @@ class MinMaxInflatedRegressor(BaseEstimator, RegressorMixin):
         self.regressor = regressor
     
     @property
+    def coef_(self) -> pd.DataFrame:
+        return pd.DataFrame({
+            key: est.coef_.reshape(-1)
+            for key, est in self.estimators.items()
+            if "coef_" in vars(est)
+        })
+    
+    @property
     def estimators(self) -> dict:
         return self.__estimators
     
@@ -267,10 +277,7 @@ class MinMaxInflatedRegressor(BaseEstimator, RegressorMixin):
             ), axis=1)
         return probs
     
-    def __calc(self, y_reg: np.ndarray, *args, **kwargs) -> np.ndarray:
-        numvals = (self.__min is not None) + (self.__max is not None)
-        if len(args) < numvals:
-            raise ValueError(f"Not enough probabilities for inflated values")
+    def __calc(self, y_reg: np.ndarray, probs: np.ndarray) -> np.ndarray:
         values = np.clip(y_reg, self.__min, self.__max).copy()
         n = len(values)
         values = values.reshape((n, 1))
@@ -280,7 +287,6 @@ class MinMaxInflatedRegressor(BaseEstimator, RegressorMixin):
         if self.__max is not None:
             max_ = np.repeat(self.__max, n).reshape((n, 1))
             values = np.concatenate((values, max_), axis=1)
-        probs = self.__get_probs(*args, **kwargs)
         return np.sum(values * probs, axis=1)
     
     def fit(self, X: np.ndarray | pd.DataFrame, y: np.ndarray | pd.Series):
@@ -303,18 +309,27 @@ class MinMaxInflatedRegressor(BaseEstimator, RegressorMixin):
             clone(self.__regressor)
             .fit(X[y_between], y[y_between])
         )
+        self.is_fitted_ = True
         return self
+    
+    def predict_proba(self, X: np.ndarray | pd.DataFrame) -> np.ndarray:
+        probs = None
+        if self.__min is not None:
+            print("Adding min probabilities")
+            probs = self.estimators['min'].predict_proba(X)[:,::-1]
+        if self.__max is not None:
+            print("Adding max probabilities")
+            maxprob = self.estimators['max'].predict_proba(X)
+            if probs is not None:
+                probs[:,-1] *= maxprob[:,0]
+                return np.concatenate((probs, maxprob[:,1].reshape(-1,1)), axis=1)
+            probs = maxprob
+        assert probs is not None, "Neither min nor max is defined"
+        return probs
     
     def predict(self, X: np.ndarray | pd.DataFrame) -> np.ndarray:
         y_hat = self.estimators['regressor'].predict(X)
-        probs = []
-        if self.__min is not None:
-            print("Adding min probabilities")
-            probs.append(self.estimators['min'].predict_proba(X)[:,1])
-        if self.__max is not None:
-            print("Adding max probabilities")
-            probs.append(self.estimators['max'].predict_proba(X)[:,1])
-        return self.__calc(y_hat, *probs)
+        return self.__calc(y_hat, self.predict_proba(X))
 
 
 class LowCountEncoder(BaseEstimator, TransformerMixin):
@@ -387,3 +402,60 @@ class LowCountEncoder(BaseEstimator, TransformerMixin):
         return pd.DataFrame(newX, index=self.__columns).T
 
 
+class TriangularGridSearch(BaseEstimator, TransformerMixin):
+    """
+    This is unfinished and not yet functional
+    """
+    def __init__(
+            self,
+            pipe,
+            param_grid: dict[str, Sequence],
+            n_scans: int = 5,
+            verbose: bool = False
+    ) -> None:
+        self.pipe = pipe
+        self.param_grid = param_grid
+        self.orig_params = {
+            k: list(v) for k,v in param_grid.items() if k in self.valid_params
+        }
+        self.params = {
+            k: list(v) for k,v in param_grid.items() if k in self.valid_params
+        }
+        self.n_scans = n_scans
+        self.verbose = verbose
+    
+    @property
+    def estimator(self):
+        if type(self.pipe) is Pipeline:
+            return self.pipe[-1]
+        return self.pipe
+    
+    @property
+    def valid_params(self) -> list:
+        keys = list(
+            inspect
+            .signature(self.estimator.__init__)
+            .parameters
+            .keys()
+        )
+        return keys
+    
+    @staticmethod
+    def process_list(the_list: list, value, verbose: bool = False) -> list:
+        ll = the_list.copy()
+        if len(ll) == 1:
+            return ll
+        diffs = list(map(lambda x: round(np.abs(x-value), 6), ll))
+        if len(diffs) > len(set(diffs)):
+            return ll
+        ll.sort(key=lambda x: np.abs(x-value))
+        if verbose: print(f"Removing item: {ll.pop()}")
+        return ll
+    
+    def update_params(self, **params):
+        for key in params.keys():
+            params[key] = self.process_list(self.params[key], params[key])
+    
+    def triangulate(self, X, y):
+        ...
+    

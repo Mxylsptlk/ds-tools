@@ -273,13 +273,14 @@ def agg_scan(
         bw: float = .1,
         scatter_alpha: float = 0.3,
         return_values: bool = False,
+        ax = plt,
         **kwargs
 ) -> tuple[np.ndarray, np.ndarray] | None:
     if type(x) is pd.Series:
         x = x.to_numpy()
     if type(y) is pd.Series:
         y = y.to_numpy()
-    plt.scatter(x, y, color='gray', alpha=scatter_alpha)
+    ax.scatter(x, y, color='gray', alpha=scatter_alpha)
     xx = np.arange(x.min(), x.max(), (bw/10*(x.max()-x.min())))
     xxd = np.ndarray(len(xx))
     bbw = int(1/bw)
@@ -291,7 +292,7 @@ def agg_scan(
         1,
         xxd
     )
-    plt.plot(xx, yy)
+    ax.plot(xx, yy)
     if return_values:
         return xx, yy
 
