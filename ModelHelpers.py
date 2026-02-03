@@ -8,6 +8,7 @@ import pandas as pd
 from scipy.special import logit, expit
 from matplotlib import pyplot as plt
 
+from imblearn.under_sampling import RandomUnderSampler
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import (
     StandardScaler, OneHotEncoder, TargetEncoder,
@@ -15,6 +16,7 @@ from sklearn.preprocessing import (
     FunctionTransformer, PolynomialFeatures
 )
 from sklearn.impute import SimpleImputer, KNNImputer
+from sklearn.metrics import root_mean_squared_error
 
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.ensemble import RandomForestRegressor
@@ -186,33 +188,46 @@ class MinMaxInflatedRegressor(BaseEstimator, RegressorMixin):
             max: float | None = None,
             classifier = LogisticRegression(),
             regressor = LinearRegression(),
-            # link: tuple[Callable] | None = None
+            rebalance: bool = False,
+            random_state: int | None = None
     ) -> None:
         super().__init__()
         nomin = min is None
         nomax = max is None
-        # nolink = link is None
         if nomin and nomax:
             raise ValueError(f"Min or Max required for inflated model")
-        # if nolink and (not nomin) and (not nomax):
-        #     self.__link = (logit, expit)
-        self.__min = min
-        self.__max = max
-        self.__classifier = classifier
-        self.__regressor = regressor
-        self.__estimators = dict()
         self.min = min
         self.max = max
+        self.__min = min
+        self.__minlim = min
+        self.__max = max
+        self.__maxlim = max
         self.classifier = classifier
         self.regressor = regressor
+        self.__estimators = dict()
+        self.rebalance = rebalance
+        self.random_state = random_state
+    
+    @staticmethod
+    def get_coef_(estimator) -> np.ndarray | None:
+        if "coef_" in vars(estimator):
+            return estimator.coef_.reshape(-1)
+        all_vars = [v for v in vars(estimator).values() if hasattr(v, '__dict__')]
+        for var in all_vars:
+            coef = MinMaxInflatedRegressor.get_coef_(var)
+            if coef is not None:
+                return coef
+        return None
     
     @property
-    def coef_(self) -> pd.DataFrame:
-        return pd.DataFrame({
-            key: est.coef_.reshape(-1)
-            for key, est in self.estimators.items()
-            if "coef_" in vars(est)
-        })
+    def coef_(self) -> np.ndarray:
+        coefs = [
+            MinMaxInflatedRegressor.get_coef_(est)
+            # est.coef_.reshape(-1)
+            for est in self.estimators.values()
+            # if "coef_" in vars(est)
+        ]
+        return np.vstack([c for c in coefs if c is not None])
     
     @property
     def estimators(self) -> dict:
@@ -236,47 +251,6 @@ class MinMaxInflatedRegressor(BaseEstimator, RegressorMixin):
         condl = pmin/pnotmax # Mutual exclusivity
         return (1-condl)*pnotmax
     
-    def __get_prob_args(self, *args, **kwargs) -> tuple:
-        inflations = (self.__min is not None) + (self.__max is not None)
-        p_min = None
-        p_max = None
-        assert len(args) + len(kwargs) == inflations, "Probability argument mismatch"
-        argsout = []
-        if self.__min is not None:
-            p_min = kwargs.get('p_min', None)
-            if p_min is None:
-                assert len(args) > 0, "p_min is required for defined minimum"
-                p_min = args[0]
-                argsout.append(p_min)
-        if self.__max is not None:
-            p_max = kwargs.get('p_max', None)
-            if p_max is None:
-                assert len(args) > 0, "p_max is required for defined maximum"
-                p_max = args[-1]
-                argsout.append(p_max)
-        return tuple(argsout)
-    
-    def __get_probs(
-            self,
-            *args,
-            **kwargs
-    ) -> np.ndarray:
-        args = self.__get_prob_args(*args, **kwargs)
-        probs = self.noninflated_prob(*args)
-        p_min = None if self.__min is None else args[0]
-        p_max = None if self.__max is None else args[-1]
-        if p_min is not None:
-            probs = np.concatenate((
-                p_min.reshape((len(p_min),1)),
-                probs.reshape((len(p_min),1))
-            ), axis=1)
-        if p_max is not None:
-            probs = np.concatenate((
-                probs.reshape((len(p_max),1)),
-                p_max.reshape((len(p_max),1))
-            ), axis=1)
-        return probs
-    
     def __calc(self, y_reg: np.ndarray, probs: np.ndarray) -> np.ndarray:
         values = np.clip(y_reg, self.__min, self.__max).copy()
         n = len(values)
@@ -289,24 +263,38 @@ class MinMaxInflatedRegressor(BaseEstimator, RegressorMixin):
             values = np.concatenate((values, max_), axis=1)
         return np.sum(values * probs, axis=1)
     
+    def __resample(self, X, y) -> tuple:
+        rus = RandomUnderSampler(random_state=self.random_state)
+        return rus.fit_resample(X.copy(), y.copy())
+    
     def fit(self, X: np.ndarray | pd.DataFrame, y: np.ndarray | pd.Series):
         y_between = np.repeat(True, len(y))
-        if self.__min is not None:
+        if self.__min is None:
+            self.__minlim = np.min(y)
+        else:
             y_min = (y == self.__min)
             y_between &= ~y_min
+            args = (X, y_min.astype(int))
+            if self.rebalance:
+                args = self.__resample(*args)
             self.estimators['min'] = (
-                clone(self.__classifier)
-                .fit(X, y_min.astype(int))
+                clone(self.classifier)
+                .fit(*args)
             )
-        if self.__max is not None:
+        if self.__max is None:
+            self.__maxlim = np.max(y)
+        else:
             y_max = (y == self.__max)
             y_between &= ~y_max
+            args = (X, y_max.astype(int))
+            if self.rebalance:
+                args = self.__resample(*args)
             self.estimators['max'] = (
-                clone(self.__classifier)
-                .fit(X, y_max.astype(int))
+                clone(self.classifier)
+                .fit(*args)
             )
         self.estimators['regressor'] = (
-            clone(self.__regressor)
+            clone(self.regressor)
             .fit(X[y_between], y[y_between])
         )
         self.is_fitted_ = True
@@ -329,7 +317,14 @@ class MinMaxInflatedRegressor(BaseEstimator, RegressorMixin):
     
     def predict(self, X: np.ndarray | pd.DataFrame) -> np.ndarray:
         y_hat = self.estimators['regressor'].predict(X)
+        y_hat = np.clip(y_hat, self.__minlim, self.__maxlim)
         return self.__calc(y_hat, self.predict_proba(X))
+    
+    def score(self,
+        X: np.ndarray | pd.DataFrame,
+        y: np.ndarray | pd.DataFrame | pd.Series
+    ) -> float | np.floating:
+        return root_mean_squared_error(y, self.predict(X))
 
 
 class LowCountEncoder(BaseEstimator, TransformerMixin):
